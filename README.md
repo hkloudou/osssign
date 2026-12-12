@@ -109,12 +109,12 @@ signed, err := osssign.Sign(
 
 | 传入的 `body` | 行为 |
 | :--- | :--- |
-| `nil`、`http.NoBody`、空的内存 Reader、空文件 | 发送空正文。`PUT` 会带上 `Content-Length: 0`；传入的空文件会被关闭 |
+| `nil`、`http.NoBody`、空的内存 Reader | 发送空正文。`PUT` 会带上 `Content-Length: 0` |
 | `*bytes.Reader`、`*bytes.Buffer`、`*strings.Reader` | 长度已知。与已签名长度不符时 `NewRequest` 直接报错 |
-| `*os.File` 等可定位的流（`io.Seeker`） | 取当前位置到末尾的字节数作为长度，其余同上。没有签入长度时也会发送 `Content-Length` |
-| 其他流（管道、`io.LimitReader` 等） | 长度未知。签入了长度时按该长度发送，并在发送过程中核对；没有签入长度时由 `net/http` 决定（HTTP/1.1 下为 chunked） |
+| `*os.File` 等可定位的流（`io.Seeker`），且当前位置之后还有内容 | 取当前位置到末尾的字节数作为长度，其余同上。没有签入长度时也会发送 `Content-Length` |
+| 其他流（管道、`io.LimitReader`、报告剩余 0 字节的文件等） | 长度未知。签入了长度时按该长度发送，并在发送过程中核对；没有签入长度时由 `net/http` 决定（HTTP/1.1 下为 chunked） |
 
-发送过程中的核对对文件和其他流都生效：实际字节数比长度多或少，请求都会在发完之前中止并返回错误，HTTP/1.1 和 HTTP/2 下 OSS 都收不到完整正文，不会留下被截断的对象。已签名长度为 0 而流的长度未知时，`NewRequest` 直接报错，请改传 `nil` 或 `http.NoBody`。
+发送过程中的核对对文件和其他流都生效：实际字节数比长度多或少，请求都会在发完之前中止并返回错误，HTTP/1.1 和 HTTP/2 下 OSS 都收不到完整正文，不会留下被截断的对象。可定位的流报告剩余 0 字节时不会被当作空正文：`/proc` 下的文件大小恒为 0 却有内容，当作空正文会静默上传一个空对象。因此已签名长度为 0 时，传入文件或其他流都会直接报错，上传空对象请传 `nil` 或 `http.NoBody`。
 
 ## 签名范围与选项
 

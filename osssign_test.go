@@ -457,9 +457,8 @@ func TestNewRequestBodyLength(t *testing.T) {
 		{"file_rest_matches_signed_length", signedLength("Content-Length", "3"), file("hello", 2), "llo"},
 		{"file_without_signed_length", unsigned, file("hello", 0), "hello"},
 		{"lowercase_header_name", signedLength("content-length", "5"), io.LimitReader(strings.NewReader("hello"), 5), "hello"},
-		{"empty_file_for_signed_zero", signedLength("Content-Length", "0"), file("", 0), ""},
-		{"empty_file_without_signed_length", unsigned, file("", 0), ""},
-		{"file_at_end_without_signed_length", unsigned, file("hello", 9), ""},
+		{"nil_for_signed_zero", signedLength("Content-Length", "0"), nil, ""},
+		{"empty_reader_for_signed_zero", signedLength("Content-Length", "0"), strings.NewReader(""), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, err := tc.signed.NewRequest(ctx, tc.body)
@@ -470,13 +469,8 @@ func TestNewRequestBodyLength(t *testing.T) {
 				t.Errorf("ContentLength = %d, want %d", req.ContentLength, len(tc.want))
 			}
 			if tc.want == "" {
-				if req.Body != http.NoBody {
-					t.Errorf("empty upload must use http.NoBody, got %T", req.Body)
-				}
-				if f, ok := tc.body.(*os.File); ok {
-					if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
-						t.Errorf("replaced body was not closed: %v", err)
-					}
+				if req.Body != nil && req.Body != http.NoBody {
+					t.Errorf("empty upload must have no body, got %T", req.Body)
 				}
 				return
 			}
@@ -487,14 +481,30 @@ func TestNewRequestBodyLength(t *testing.T) {
 		})
 	}
 
+	// 不读取就无法确定长度的流必须原样交给 net/http，不能被当作空正文。可定位却报告
+	// 剩余 0 字节的文件也在此列：/proc 下的文件大小恒为 0 却有内容。
 	pipe, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pipe.Close()
 	defer w.Close()
-	if req, err := unsigned.NewRequest(ctx, pipe); err != nil || req.ContentLength != 0 || req.Body == http.NoBody {
-		t.Errorf("a pipe must stay a stream of unknown length: %v", err)
+	streams := map[string]io.Reader{"pipe": pipe, "empty_file": file("", 0), "file_at_end": file("hello", 9)}
+	if proc, err := os.Open("/proc/self/cmdline"); err == nil {
+		defer proc.Close()
+		streams["procfs_file"] = proc
+	}
+	for name, body := range streams {
+		req, err := unsigned.NewRequest(ctx, body)
+		if err != nil || req.ContentLength != 0 || req.Body == nil || req.Body == http.NoBody {
+			t.Errorf("%s must stay a stream of unknown length: %v", name, err)
+			continue
+		}
+		if name == "procfs_file" {
+			if got, err := io.ReadAll(req.Body); err != nil || len(got) == 0 {
+				t.Errorf("procfs content was dropped: %q, %v", got, err)
+			}
+		}
 	}
 
 	for _, tc := range []struct {
@@ -504,8 +514,8 @@ func TestNewRequestBodyLength(t *testing.T) {
 	}{
 		{"file_longer_than_signed", signedLength("Content-Length", "3"), file("hello", 0)},
 		{"file_shorter_than_signed", signedLength("Content-Length", "9"), file("hello", 0)},
-		{"empty_file_for_signed_length", signedLength("Content-Length", "3"), file("", 0)},
 		{"file_for_signed_zero", signedLength("Content-Length", "0"), file("hello", 0)},
+		{"empty_file_for_signed_zero", signedLength("Content-Length", "0"), file("", 0)},
 		{"pipe_for_signed_zero", signedLength("Content-Length", "0"), pipe},
 		{"position_cannot_be_restored", unsigned, brokenSeeker{strings.NewReader("hello")}},
 		{"non_numeric_length", signedLength("Content-Length", "abc"), nil},
