@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -255,6 +257,10 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 		{"empty_method", "", cfg, "bkt", "a.dat", nil},
 		{"lowercase_method", "put", cfg, "bkt", "a.dat", nil},
 		{"newline_method", "PUT\nGET", cfg, "bkt", "a.dat", nil},
+		{"post_method", http.MethodPost, cfg, "bkt", "a.dat", nil},
+		{"options_method", http.MethodOptions, cfg, "bkt", "a.dat", nil},
+		{"patch_method", http.MethodPatch, cfg, "bkt", "a.dat", nil},
+		{"misspelled_method", "DELET", cfg, "bkt", "a.dat", nil},
 		{"oss_prefix_region", http.MethodPut, Config{Region: "oss-cn-hangzhou", AccessKey: "ak", SecretKey: "sk"}, "bkt", "a.dat", nil},
 		{"endpoint_as_region", http.MethodPut, Config{Region: "oss-cn-hangzhou.aliyuncs.com", AccessKey: "ak", SecretKey: "sk"}, "bkt", "a.dat", nil},
 		{"empty_ak", http.MethodPut, Config{Region: "cn-hangzhou", AccessKey: "", SecretKey: "sk"}, "bkt", "a.dat", nil},
@@ -271,6 +277,13 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 		{"leading_backslash_key", http.MethodPut, cfg, "bkt", "\\a.dat", nil},
 		{"invalid_utf8_key", http.MethodPut, cfg, "bkt", "a\xff", nil},
 		{"oversized_key", http.MethodPut, cfg, "bkt", strings.Repeat("中", 342), nil},
+		{"dot_key", http.MethodPut, cfg, "bkt", ".", nil},
+		{"dot_dot_key", http.MethodPut, cfg, "bkt", "..", nil},
+		{"leading_dot_segment", http.MethodPut, cfg, "bkt", "./a.dat", nil},
+		{"inner_dot_dot_segment", http.MethodGet, cfg, "bkt", "a/../b.dat", nil},
+		{"trailing_dot_segment", http.MethodPut, cfg, "bkt", "a/.", nil},
+		{"non_ascii_ak", http.MethodPut, Config{Region: "cn-hangzhou", AccessKey: "ak密钥", SecretKey: "sk"}, "bkt", "a.dat", nil},
+		{"non_ascii_token", http.MethodPut, Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk", SecurityToken: "令牌"}, "bkt", "a.dat", nil},
 		{"ttl_too_short", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithTTL(500 * time.Millisecond)}},
 		{"ttl_zero", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithTTL(0)}},
 		{"ttl_over_7d", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithTTL(7*24*time.Hour + time.Second)}},
@@ -283,6 +296,16 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 		{"prefixed_meta_key", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("x-oss-meta-path", "/a")}},
 		{"invalid_meta_key", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("bad_key", "v")}},
 		{"newline_in_meta_val", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("path", "/a\nx-oss-object-acl: public-read")}},
+		{"non_ascii_meta_val", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("author", "张三")}},
+		{"leading_space_meta_val", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("tag", " v1")}},
+		{"trailing_space_meta_val", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("tag", "v1 ")}},
+		{"del_in_meta_val", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithMeta("tag", "v\x7f1")}},
+		{"padded_content_type", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentType(" application/json ")}},
+		{"non_ascii_content_type", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentType("text/plain; name=文件")}},
+		{"body_then_other_length", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithBody([]byte("hello")), WithContentLength(100)}},
+		{"length_then_other_body", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentLength(0), WithBody([]byte("hello"))}},
+		{"body_then_other_md5", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithBody([]byte("hello")), WithContentMD5(ContentMD5([]byte("world")))}},
+		{"two_lengths", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentLength(1), WithContentLength(2)}},
 	}
 	for _, tc := range badCalls {
 		t.Run(tc.name, func(t *testing.T) {
@@ -293,7 +316,9 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
-func TestSignRejectsBodyOptionsForBodylessMethods(t *testing.T) {
+// TestSignRejectsUploadOptionsForNonPut 确保上传约束只能签进 PUT：签进其他方法的 URL
+// 要么因为常规下载不带这些头而 403，要么带上了也不起任何作用。
+func TestSignRejectsUploadOptionsForNonPut(t *testing.T) {
 	cfg := Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"}
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
@@ -309,6 +334,9 @@ func TestSignRejectsBodyOptionsForBodylessMethods(t *testing.T) {
 				{"zero_length", WithContentLength(0)},
 				{"length", WithContentLength(4)},
 				{"md5", WithContentMD5(ContentMD5([]byte("data")))},
+				{"content_type", WithContentType("application/json")},
+				{"forbid_overwrite", WithForbidOverwrite()},
+				{"meta", WithMeta("path", "/a")},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					signed, err := Sign(method, cfg, "bkt", "test.dat", tc.opt)
@@ -359,6 +387,217 @@ func TestSignedLengthMismatch(t *testing.T) {
 	}
 }
 
+// TestKeysWithDotsThatAreNotSegments 确认只拒绝恰好是 "." 或 ".." 的路径段。
+func TestKeysWithDotsThatAreNotSegments(t *testing.T) {
+	cfg := Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"}
+	for _, key := range []string{".hidden", "a..b", "a/.b", "...", "a/b.", "a//b", "dir/"} {
+		if _, err := Sign(http.MethodPut, cfg, "bkt", key); err != nil {
+			t.Errorf("key %q: %v", key, err)
+		}
+	}
+}
+
+// TestBodyOptionsMustAgree 确认重复指定相同的长度与摘要不报错，并且 WithBody 在调用时
+// 就已算好摘要。
+func TestBodyOptionsMustAgree(t *testing.T) {
+	cfg := Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"}
+	data := []byte("hello")
+	want := ContentMD5(data)
+	opt := WithBody(data)
+	copy(data, "HELLO")
+	signed, err := Sign(http.MethodPut, cfg, "bkt", "a.dat", opt, WithContentLength(5), WithContentMD5(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signed.Headers["Content-MD5"] != want || signed.Headers["Content-Length"] != "5" {
+		t.Fatalf("unexpected headers: %v", signed.Headers)
+	}
+}
+
+// tempFile 返回一个内容为 content、读取位置在 skip 处的临时文件。
+func tempFile(t *testing.T, content string, skip int64) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "body-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(skip, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// TestNewRequestBodyLength 验证 NewRequest 对内存 Reader、文件与管道的长度判定。
+func TestNewRequestBodyLength(t *testing.T) {
+	ctx := context.Background()
+	const target = "https://bkt.oss-cn-hangzhou.aliyuncs.com/a.dat"
+	signedLength := func(key string, n int) Signed {
+		return Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{key: strconv.Itoa(n)}}
+	}
+	unsigned := Signed{URL: target, Method: http.MethodPut}
+	pipe, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	defer w.Close()
+
+	// 签入了长度：内存 Reader 当场核对，文件和其他流按已签名长度发送。
+	for _, tc := range []struct {
+		name   string
+		signed Signed
+		body   io.Reader
+		want   string // 期望发出的正文
+	}{
+		{"reader_matches", signedLength("Content-Length", 5), strings.NewReader("hello"), "hello"},
+		{"file_matches", signedLength("Content-Length", 5), tempFile(t, "hello", 0), "hello"},
+		{"rest_of_file_matches", signedLength("Content-Length", 3), tempFile(t, "hello", 2), "llo"},
+		{"lowercase_header_name", signedLength("content-length", 5), io.LimitReader(strings.NewReader("hello"), 5), "hello"},
+		{"nil_for_zero", signedLength("Content-Length", 0), nil, ""},
+		{"no_body_for_zero", signedLength("Content-Length", 0), http.NoBody, ""},
+		{"empty_reader_for_zero", signedLength("Content-Length", 0), strings.NewReader(""), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := tc.signed.NewRequest(ctx, tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.ContentLength != int64(len(tc.want)) {
+				t.Errorf("ContentLength = %d, want %d", req.ContentLength, len(tc.want))
+			}
+			if tc.want == "" {
+				if req.Body != nil && req.Body != http.NoBody {
+					t.Errorf("empty upload must have no body, got %T", req.Body)
+				}
+				return
+			}
+			got, err := io.ReadAll(req.Body)
+			if err != nil || string(got) != tc.want {
+				t.Errorf("body = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+
+	// Linux 伪文件的 Seek 偏移量不反映可读长度：/proc 下报告 0，/sys 下报告 4096。
+	// 按实际内容的长度签名后必须能原样发出，不能被判为空正文或长度不符。
+	for _, path := range []string{"/proc/self/cmdline", "/sys/devices/system/cpu/online"} {
+		content, err := os.ReadFile(path)
+		if err != nil || len(content) == 0 {
+			continue // 非 Linux 或沙箱中不可读
+		}
+		t.Run(path, func(t *testing.T) {
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			req, err := signedLength("Content-Length", len(content)).NewRequest(ctx, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(req.Body); err != nil || !bytes.Equal(got, content) {
+				t.Errorf("body = %q, %v; want %q", got, err, content)
+			}
+		})
+	}
+
+	// 没有签入长度：文件和管道原样交给 net/http，不设置长度，也不替换正文。
+	for name, body := range map[string]io.Reader{"pipe": pipe, "file": tempFile(t, "hello", 0), "empty_file": tempFile(t, "", 0)} {
+		req, err := unsigned.NewRequest(ctx, body)
+		if err != nil || req.ContentLength != 0 || req.Body == nil || req.Body == http.NoBody {
+			t.Errorf("unsigned %s must stay a stream of unknown length: %v", name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		signed Signed
+		body   io.Reader
+	}{
+		{"reader_longer_than_signed", signedLength("Content-Length", 3), strings.NewReader("hello")},
+		{"reader_shorter_than_signed", signedLength("Content-Length", 9), strings.NewReader("hello")},
+		{"nil_for_signed_length", signedLength("Content-Length", 3), nil},
+		{"reader_for_signed_zero", signedLength("Content-Length", 0), strings.NewReader("hello")},
+		{"file_for_signed_zero", signedLength("Content-Length", 0), tempFile(t, "hello", 0)},
+		{"empty_file_for_signed_zero", signedLength("Content-Length", 0), tempFile(t, "", 0)},
+		{"pipe_for_signed_zero", signedLength("Content-Length", 0), pipe},
+		{"non_numeric_length", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Length": "abc"}}, nil},
+		{"non_canonical_length", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Length": "05"}}, nil},
+		{"negative_length", signedLength("content-length", -1), nil},
+		{"invalid_url", Signed{URL: "://", Method: http.MethodPut}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.signed.NewRequest(ctx, tc.body); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+// TestStreamLengthEnforcedOnTheWire 验证文件和其他长度未知的流在 HTTP/1.1 与 HTTP/2 下
+// 行为一致：恰好等于签名长度时上传成功；更长、更短或中途出错时，服务端都收不到完整正文。
+func TestStreamLengthEnforcedOnTheWire(t *testing.T) {
+	stream := func(parts ...string) io.Reader {
+		readers := make([]io.Reader, len(parts))
+		for i, part := range parts {
+			readers[i] = strings.NewReader(part)
+		}
+		return io.MultiReader(readers...) // 长度对 net/http 未知
+	}
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		for _, tc := range []struct {
+			name     string
+			body     io.Reader
+			complete bool
+		}{
+			{"exact", stream("hel", "lo"), true},
+			{"exact_file", tempFile(t, "hello", 0), true},
+			{"longer_file", tempFile(t, "helloWORLD", 0), false},
+			{"shorter_file", tempFile(t, "hel", 0), false},
+			{"empty_file", tempFile(t, "", 0), false},
+			{"longer", stream("hel", "lo", "WORLD"), false},
+			{"longer_in_one_read", io.LimitReader(strings.NewReader("helloWORLD"), 10), false},
+			{"shorter", stream("hel"), false},
+			{"source_fails_after_signed_length", io.MultiReader(strings.NewReader("hello"), failingReader{}), false},
+		} {
+			t.Run(proto+"/"+tc.name, func(t *testing.T) {
+				var complete atomic.Bool
+				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Proto != proto {
+						t.Errorf("served over %s, want %s", r.Proto, proto)
+					}
+					if body, err := io.ReadAll(r.Body); err == nil && r.ContentLength == 5 && string(body) == "hello" {
+						complete.Store(true)
+					}
+				}))
+				srv.EnableHTTP2 = proto == "HTTP/2.0"
+				srv.StartTLS()
+				signed := Signed{URL: srv.URL + "/a.dat", Method: http.MethodPut, Headers: map[string]string{"Content-Length": "5"}}
+				req, err := signed.NewRequest(context.Background(), tc.body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := srv.Client().Do(req)
+				if err == nil {
+					resp.Body.Close()
+				}
+				srv.Close() // 等待处理函数结束
+				if (err == nil) != tc.complete || complete.Load() != tc.complete {
+					t.Errorf("client error = %v, server received the complete body = %t, want complete = %t", err, complete.Load(), tc.complete)
+				}
+			})
+		}
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("source failed") }
+
 // toFake 把任何发往虚拟 OSS 主机的请求转给本地 httptest 服务器，同时保留原始 Host。
 type toFake struct {
 	server *url.URL
@@ -408,7 +647,7 @@ func TestEndToEndFakeOSS(t *testing.T) {
 		ttlSec, _ := strconv.ParseInt(q.Get("x-oss-expires"), 10, 64)
 		verifyCfg := cfg
 		verifyCfg.SecurityToken = q.Get("x-oss-security-token")
-		wantQ := signQuery(r.Method, bucket, key, verifyCfg, gotHeaders, additional, time.Duration(ttlSec)*time.Second, at)
+		wantQ, _ := url.ParseQuery(signQuery(r.Method, bucket, escapePath(key), verifyCfg, gotHeaders, additional, time.Duration(ttlSec)*time.Second, at))
 		if q.Get("x-oss-signature") != wantQ.Get("x-oss-signature") {
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, "SignatureDoesNotMatch")
