@@ -306,6 +306,9 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 		{"length_then_other_body", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentLength(0), WithBody([]byte("hello"))}},
 		{"body_then_other_md5", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithBody([]byte("hello")), WithContentMD5(ContentMD5([]byte("world")))}},
 		{"two_lengths", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentLength(1), WithContentLength(2)}},
+		{"zero_length_with_non_empty_md5", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentLength(0), WithContentMD5(ContentMD5([]byte("hello")))}},
+		{"non_empty_md5_with_zero_length", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentMD5(ContentMD5([]byte("hello"))), WithContentLength(0)}},
+		{"length_with_empty_md5", http.MethodPut, cfg, "bkt", "a.dat", []Option{WithContentLength(5), WithContentMD5(ContentMD5(nil))}},
 	}
 	for _, tc := range badCalls {
 		t.Run(tc.name, func(t *testing.T) {
@@ -411,6 +414,14 @@ func TestBodyOptionsMustAgree(t *testing.T) {
 	}
 	if signed.Headers["Content-MD5"] != want || signed.Headers["Content-Length"] != "5" {
 		t.Fatalf("unexpected headers: %v", signed.Headers)
+	}
+
+	// 空正文的长度与摘要分开指定时也必须相符。
+	if ContentMD5(nil) != emptyMD5 {
+		t.Fatalf("emptyMD5 = %q, want %q", emptyMD5, ContentMD5(nil))
+	}
+	if _, err := Sign(http.MethodPut, cfg, "bkt", "a.dat", WithContentLength(0), WithContentMD5(emptyMD5)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -529,6 +540,8 @@ func TestNewRequestBodyLength(t *testing.T) {
 		{"non_canonical_length", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Length": "05"}}, nil},
 		{"negative_length", signedLength("content-length", -1), nil},
 		{"invalid_url", Signed{URL: "://", Method: http.MethodPut}, nil},
+		{"length_twice_in_different_case", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Length": "5", "content-length": "10"}}, strings.NewReader("hello")},
+		{"header_twice_in_different_case", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Type": "a/b", "content-type": "c/d"}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := tc.signed.NewRequest(ctx, tc.body); err == nil {
@@ -563,6 +576,8 @@ func TestStreamLengthEnforcedOnTheWire(t *testing.T) {
 			{"longer_in_one_read", io.LimitReader(strings.NewReader("helloWORLD"), 10), false},
 			{"shorter", stream("hel"), false},
 			{"source_fails_after_signed_length", io.MultiReader(strings.NewReader("hello"), failingReader{}), false},
+			{"source_fails_with_last_bytes", &failingReader{data: "hello"}, false},
+			{"source_fails_midway", &failingReader{data: "hel"}, false},
 		} {
 			t.Run(proto+"/"+tc.name, func(t *testing.T) {
 				var complete atomic.Bool
@@ -594,9 +609,13 @@ func TestStreamLengthEnforcedOnTheWire(t *testing.T) {
 	}
 }
 
-type failingReader struct{}
+// failingReader 在同一次 Read 里交出 data 并报告错误。io.Reader 允许这样返回，带尾部
+// 校验的解密或解压流在读出最后一块时发现校验失败就是如此。
+type failingReader struct{ data string }
 
-func (failingReader) Read([]byte) (int, error) { return 0, errors.New("source failed") }
+func (f failingReader) Read(p []byte) (int, error) {
+	return copy(p, f.data), errors.New("source failed")
+}
 
 // toFake 把任何发往虚拟 OSS 主机的请求转给本地 httptest 服务器，同时保留原始 Host。
 type toFake struct {
