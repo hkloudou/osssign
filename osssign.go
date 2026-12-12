@@ -135,6 +135,10 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 	//   - /sys/devices/system/cpu/online 报告 4096，实际只有 4 字节。按正确的 4 字节签名
 	//     反而会被判为长度不符而拒绝。
 	//
+	// 换成 Stat().Size() 也一样不可靠：它对这两个文件同样报告 0 和 4096，而且
+	// Mode().IsRegular() 都返回 true，无法据此把伪文件排除在外。内核为这类文件填的
+	// 大小只是占位值，内容要到读取时才生成。
+	//
 	// 两种情况都无法在不读取的前提下与普通文件区分。所以文件和管道一样按未知长度处理，
 	// 以签名为准，由 exactReader 在发送时核对。长度不符仍然会被拦下，只是报错的时机从
 	// 构造请求推迟到了发送；net/http 自己也不探测 *os.File 的长度。
