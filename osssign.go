@@ -92,6 +92,10 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 	if err != nil {
 		return nil, err
 	}
+	// 找出已签名的长度，-1 表示没有签入。头名称不区分大小写：Signed 经 JSON 转给另一个
+	// 服务后，键名可能被网关改成小写的 "content-length"。按固定写法查找会漏掉它，于是
+	// 不设置 req.ContentLength；而 net/http 发请求时只看 req.ContentLength，不看
+	// req.Header 里的 Content-Length，结果是已签名的头没有发出，OSS 返回 403。
 	signed := int64(-1)
 	for k, v := range s.Headers {
 		req.Header.Set(k, v)
@@ -108,15 +112,22 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 	}
 	switch {
 	case signed >= 0 && length >= 0 && length != signed:
+		// 两个长度都已知且不相等：发出去必然失败，在这里报错最清楚。
 		return nil, fmt.Errorf("osssign: body length %d does not match signed length %d", length, signed)
 	case signed == 0 && length < 0:
-		// 有 body 时，net/http 把长度 0 解释为未知长度，不会发送 Content-Length: 0。
+		// 签的是空正文，传入的却是长度未知的流。req.ContentLength 为 0 而 Body 非空时，
+		// net/http 把它解释为“长度未知”：HTTP/1.1 改走 chunked，HTTP/2 不带
+		// content-length，两种情况都发不出已签名的 Content-Length: 0。要确认流是空的
+		// 只能去读它，所以直接拒绝。
 		return nil, errors.New("osssign: signed length is zero; pass nil or http.NoBody for an empty upload")
 	case signed > 0:
+		// 流的长度未知时以签名为准，发送过程中由 exactReader 核对。
 		length = signed
 	}
+	// req.ContentLength == 0 说明 net/http 自己不知道这个正文的长度（文件、管道等）。
+	// 不替它设置的话，HTTP/1.1 会改走 chunked，HTTP/2 不带 content-length，已签名的
+	// Content-Length 都发不出去。内存 Reader 的长度由 net/http 保证，不需要再包一层。
 	if length > 0 && req.ContentLength == 0 {
-		// net/http 不知道这个流的长度：不设置就会改走 chunked 并丢掉 Content-Length。
 		req.Body = &exactReader{ReadCloser: req.Body, left: length}
 		req.ContentLength = length
 	}
@@ -125,14 +136,30 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 
 // bodyLength 返回 body 尚未读取的字节数；不读取流就无法得知时返回 -1。
 //
-// 可定位的流报告剩余 0 字节时也算未知：/proc 下的文件大小恒为 0 却有内容，当作空
-// 正文会静默上传一个空对象。
+// 为什么要探测可定位的流：http.NewRequestWithContext 只认识 *bytes.Buffer、
+// *bytes.Reader 和 *strings.Reader，对 *os.File 一律把 ContentLength 留为 0。只依赖
+// 它会有两个问题：
+//
+//   - 签入了长度时，文件大小不符（包括空文件）无法在构造请求时发现，要到发送时才暴露。
+//   - 没有签入长度时，文件在 HTTP/1.1 下走 chunked，在 HTTP/2 下不带 content-length。
+//     带上明确的 Content-Length 是对象存储普遍接受的上传方式，官方 SDK 也是这样探测的。
+//
+// 为什么剩余 0 字节也算未知：最初的实现把“可定位且剩余 0 字节”当作空正文，换成
+// http.NoBody 发送。但 Linux 的 /proc 文件不遵守这个约定，例如 /proc/self/cmdline 的
+// Seek(0, io.SeekEnd) 返回 0、Stat 报告大小 0、文件模式还是普通文件，实际却能读出
+// 内容。把它当作空正文会静默上传一个空对象而不报任何错。偏移量和文件模式都无法把它
+// 与真正的空文件区分开，要区分只能去读，所以只信任正数的剩余长度。代价是真正的空
+// 文件不会被识别为空：已签名长度为 0 时传入空文件会报错，需要改传 nil 或 http.NoBody。
+//
+// 报告了错误的正数大小的伪文件（如 sysfs）不会造成静默错误：发送时 exactReader 会
+// 发现实际内容与长度不符并中止请求。
 func bodyLength(req *http.Request, body io.Reader) (int64, error) {
 	if req.Body == nil || req.Body == http.NoBody {
+		// 传入 nil、http.NoBody 或空的内存 Reader（net/http 会把后者换成 NoBody）。
 		return 0, nil
 	}
 	if req.ContentLength > 0 {
-		return req.ContentLength, nil
+		return req.ContentLength, nil // net/http 已识别的内存 Reader
 	}
 	seeker, ok := body.(io.Seeker)
 	if !ok {
@@ -140,13 +167,14 @@ func bodyLength(req *http.Request, body io.Reader) (int64, error) {
 	}
 	cur, err := seeker.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return -1, nil // 管道等不可定位的文件
+		return -1, nil // 管道也是 *os.File，但不可定位
 	}
 	end, err := seeker.Seek(0, io.SeekEnd)
 	if err != nil {
 		return -1, nil
 	}
 	if _, err := seeker.Seek(cur, io.SeekStart); err != nil {
+		// 读取位置已经移到末尾又回不去，继续发送只会发出错误的内容。
 		return 0, fmt.Errorf("osssign: restore body position: %w", err)
 	}
 	if end <= cur {
@@ -156,8 +184,33 @@ func bodyLength(req *http.Request, body io.Reader) (int64, error) {
 }
 
 // exactReader 只交出恰好 left 字节，源更长或更短都报错，让请求在发完之前中止。
-// 读满时先确认源已结束，源更长就扣下最后一段：否则 HTTP/1.1 会先把前 left 字节作为
-// 完整正文发给 OSS，之后才报告长度不符。源提前结束时 HTTP/2 则根本不会报错。
+//
+// 只设置 req.ContentLength 而不包这一层时，net/http 在两种协议下的表现不同，
+// 以下是用“声明 5 字节”的请求实测的结果：
+//
+//	源比声明长（实际 10 字节）
+//	  HTTP/1.1  先把前 5 字节作为完整正文发出，服务端收到一个合法请求并可能已经
+//	            写入对象；之后 net/http 把源里剩下的数据全部读完丢弃，才向调用方
+//	            报错 "ContentLength=5 with Body length 10"。
+//	  HTTP/2    读满时预读 1 字节，发现还有数据就在结束流之前取消，服务端收不到
+//	            完整正文。
+//	源比声明短（实际 3 字节）
+//	  HTTP/1.1  连接中断，调用方得到错误。
+//	  HTTP/2    调用方得不到任何错误，结果完全取决于服务端如何处理长度不符的流。
+//
+// 第一种情况的后果最重：OSS 上已经有了对象（只签长度时是被截断的前缀），调用方却
+// 以为上传失败；签了 WithForbidOverwrite 时，重试只会一直得到 409。源很大或是不会
+// 结束的管道时，HTTP/1.1 还会阻塞到读完为止。
+//
+// 所以这里统一成 HTTP/2 对“更长”的做法，并补上它对“更短”缺的那一半：
+//
+//   - 读满 left 字节时先预读 1 字节确认源已结束。源更长就返回错误，并扣下刚读到的
+//     最后一段不交出去，服务端收到的正文不完整，不会写入对象。
+//   - 源在读满之前结束时把 io.EOF 换成明确的错误，HTTP/2 下也会取消流。
+//
+// 预读会一直等到源给出数据或结束。这与 net/http 自身的行为相同（HTTP/2 同样预读，
+// HTTP/1.1 会读完剩余数据），没有引入新的阻塞。OSS 的 URL 都是 https，本来就用不上
+// *os.File 的 sendfile，多包一层没有性能损失。
 type exactReader struct {
 	io.ReadCloser
 	left int64
@@ -174,11 +227,12 @@ func (e *exactReader) Read(p []byte) (int, error) {
 	e.left -= int64(n)
 	switch {
 	case e.left == 0 && err == nil:
+		// io.ReadFull 会重试合法的 (0, nil) 读取，直到读到 1 字节或源报告结束。
 		var extra [1]byte
 		if _, err := io.ReadFull(e.ReadCloser, extra[:]); err == nil {
 			return 0, errors.New("osssign: body is longer than the signed or detected length")
 		} else if err != io.EOF {
-			return 0, err
+			return 0, err // 确认不了源是否结束，就不能把最后一段交出去
 		}
 	case e.left > 0 && err == io.EOF:
 		err = fmt.Errorf("osssign: body ended %d bytes short of the signed or detected length", e.left)
@@ -210,8 +264,12 @@ func (o *options) failf(format string, args ...any) {
 	}
 }
 
-// setLength 与 setMD5 拒绝前后不一致的重复指定：例如 WithBody 之后再用另一个值
-// 调用 WithContentLength，签出的 URL 不存在能同时满足两项约束的正文。
+// setLength 与 setMD5 拒绝前后不一致的重复指定。
+//
+// 此前是后传入的选项静默覆盖前一个，而 WithBody 同时写入长度和摘要，于是会出现只被
+// 覆盖一半的组合：WithBody([]byte("hello")) 之后再传 WithContentLength(100)，签出的是
+// “hello 的 MD5 加长度 100”。这样的 URL 能签出来，却不存在能同时通过两项校验的正文，
+// 任何上传都会失败，而且要到上传时才发现。重复指定相同的值不算冲突。
 func (o *options) setLength(n int64) {
 	if o.hasContentLen && o.contentLength != n {
 		o.failf("osssign: conflicting content lengths %d and %d", o.contentLength, n)
@@ -279,6 +337,9 @@ func WithContentMD5(md5Base64 string) Option {
 // WithContentMD5(ContentMD5(data)) 与 WithContentLength(int64(len(data)))。
 // 摘要在调用 WithBody 时就已算好，之后修改 data 不影响签名。
 func WithBody(data []byte) Option {
+	// 此前摘要在 Sign 执行选项时才计算。调用方若先构造选项再修改 data，签进去的是
+	// 修改后的内容；复用同一个选项则每次签名都重算一遍 MD5，并发复用时还会与对 data
+	// 的写入形成数据竞争。
 	sum, n := ContentMD5(data), int64(len(data))
 	return func(o *options) {
 		o.setMD5(sum)
@@ -355,6 +416,15 @@ func WithNow(t time.Time) Option {
 // 用于其他方法时返回错误：它们会变成下载或删除时必须携带却不起作用的请求头。
 // key 不能含有 "." 或 ".." 路径段，多数 HTTP 客户端会折叠这类路径而使签名失效。
 func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed, error) {
+	// 方法用白名单。此前接受任意大写方法，只单独拒绝 GET、HEAD、DELETE 携带正文选项，
+	// 留下两个问题：
+	//
+	//   - net/http 只为 POST、PUT、PATCH 发送 Content-Length: 0（HTTP/1.1 见 transfer.go
+	//     的 shouldSendContentLength，HTTP/2 规则相同）。OPTIONS 或任何自定义方法加上
+	//     WithContentLength(0) 都能签名成功，实际请求却不带这个已签名的头，必然 403，
+	//     与当初 GET 的问题是同一个。
+	//   - 本库不签入 ?append、?uploads、?acl 这类子资源查询参数，这四个方法之外签出的
+	//     URL 在 OSS 上没有对应的操作；拼错的方法名（如 "DELET"）也应该在这里拦下。
 	switch method {
 	case http.MethodPut, http.MethodGet, http.MethodHead, http.MethodDelete:
 	default:
@@ -378,6 +448,11 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 	if len(key) == 0 || len(key) > 1023 || !utf8.ValidString(key) || key[0] == '/' || key[0] == '\\' {
 		return Signed{}, errors.New("osssign: key must be 1 to 1023 UTF-8 bytes and must not start with a slash or backslash")
 	}
+	// 签名与官方 SDK 一样按 key 的原样计算，Go 的 HTTP 客户端也会原样发送
+	// "/a/../b.dat"。但浏览器、Node.js、未加 --path-as-is 的 curl 和多数代理会按
+	// RFC 3986 5.2.4 把它折叠成 "/b.dat" 再发出，到达 OSS 的路径与签名不符，返回 403。
+	// 这样的 URL 只在 Go 里能用，交给别的客户端就失效，所以直接拒绝。只拦恰好是
+	// "." 或 ".." 的路径段，".hidden"、"a..b" 不会被折叠，不受影响。
 	for segment := range strings.SplitSeq(key, "/") {
 		if segment == "." || segment == ".." {
 			return Signed{}, errors.New(`osssign: key must not contain "." or ".." path segments`)
@@ -393,6 +468,16 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 	if o.err != nil {
 		return Signed{}, o.err
 	}
+	// 上传约束只能签进 PUT。它们在 OSS V4 中都参与签名，签进 GET、HEAD 或 DELETE 后：
+	//
+	//   - 请求方必须原样带上这些头。浏览器直接打开链接、http.Get 这类普通下载不会带，
+	//     返回 403。
+	//   - 即使带上，OSS 在下载和删除时也不用它们校验任何东西，例如 DELETE 加
+	//     WithForbidOverwrite 并不提供任何保护。
+	//   - 正文选项还发不出去：net/http 不为这些方法发送 Content-Length: 0，所以
+	//     WithBody(nil) 和 WithContentLength(0) 也一并拒绝。
+	//
+	// 调用方复用同一组选项给不同方法签名时最容易踩到，所以报错而不是静默忽略。
 	upload := o.hasContentLen || o.hasContentMD5 || o.hasContentType || o.forbidOverwrite || len(o.meta) > 0
 	if method != http.MethodPut && upload {
 		return Signed{}, fmt.Errorf("osssign: %s does not support WithBody, WithContentLength, WithContentMD5, WithContentType, WithForbidOverwrite or WithMeta", method)
@@ -461,6 +546,9 @@ func signQuery(method, bucket, path string, cfg Config, headers map[string]strin
 	// "x-oss-meta-a-b:..." 会因 '-' < ':' 排到 "x-oss-meta-a:..." 前面）。
 	values := make(map[string]string, len(headers))
 	names := make([]string, 0, len(headers))
+	// 取值用 strings.TrimSpace，与官方 SDK 一致。它会去掉 Unicode 空白，而 HTTP 传输
+	// 只去掉首尾的 ASCII 空格和制表符。Sign 用 validHeaderValue 保证自己传进来的值
+	// 首尾没有任何空白，裁剪前后相同，不存在“签的值”与“发的值”不一致的问题。
 	for k, v := range headers {
 		if low := strings.ToLower(k); isDefaultSignedHeader(low) || slices.Contains(addList, low) {
 			values[low] = strings.TrimSpace(v)
@@ -476,7 +564,17 @@ func signQuery(method, bucket, path string, cfg Config, headers map[string]strin
 		signedHeaders.WriteByte('\n')
 	}
 
-	// CanonicalQuery 要求按参数名排序，下面就是按该顺序写的，所以它也直接用作 URL 的查询串。
+	// CanonicalQuery 要求参数按名称排序并做百分号编码。参数只有下面固定的六个，直接按
+	// 排好的顺序写出，写出来的串既是 CanonicalQuery，也是 URL 的查询串（签名追加在
+	// 末尾，查询参数的先后不影响请求）。
+	//
+	// 此前是先放进 url.Values，签名时逐个编码、拼成 "k=v" 再排序，返回后又用
+	// Values.Encode 重新排序和编码一遍来生成 URL。除了每次签名多做一遍编码和几十次
+	// 分配，对 "k=v" 整串排序还有隐患：一个参数名是另一个的前缀时，'=' 与后续字符的
+	// 大小关系会让顺序与按名称排序不同。现有参数没有这种情况；以后新增参数时，请按
+	// 名称顺序插入到下面对应的位置。
+	//
+	// x-oss-date 和 x-oss-expires 只含字母和数字，不需要编码。
 	var query strings.Builder
 	if addJoined != "" {
 		query.WriteString("x-oss-additional-headers=" + escape(addJoined) + "&")
@@ -511,8 +609,22 @@ func isDefaultSignedHeader(low string) bool {
 	return low == "content-type" || low == "content-md5" || strings.HasPrefix(low, "x-oss-")
 }
 
-// validHeaderValue 报告 s 能否原样作为请求头或凭证字段值：只允许可打印 ASCII，
-// 且首尾不能是空格。
+// validHeaderValue 报告 s 能否原样作为请求头或凭证字段值：只允许可打印 ASCII
+// （0x20 到 0x7E），且首尾不能是空格。
+//
+// 此前只拒绝控制字符，放行的两类值都会出问题：
+//
+//   - 首尾空格，如 WithMeta("tag", " v1 ")。签名按裁剪后的 "v1" 计算，Signed.Headers
+//     里却是原样的 " v1 "。HTTP/1.1 会在传输中剥掉首尾空格，OSS 存下的是 "v1"，与
+//     调用方传入的值不一致；HTTP/2 则规定字段值不得以空格开头或结尾（RFC 9113
+//     8.2.1），严格的接入层可以直接拒绝这个请求。
+//   - 非 ASCII 字符，如 WithMeta("author", "张三")。Go 能原样发送，但浏览器的 fetch 和
+//     XMLHttpRequest、Node.js 都拒绝码点大于 0xFF 的请求头值，直接抛出异常；OSS 文档
+//     也没有说明元数据值允许的字符集。全角空格（U+3000）这类 Unicode 空白还会让签名
+//     时的裁剪与传输时的裁剪结果不同。
+//
+// 需要保存这些字符时由调用方先编码（如 URL 编码）。限制为 ASCII 之后，Signed 经 JSON
+// 传递也不会再遇到非法 UTF-8 被编码器替换的问题。
 func validHeaderValue(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] > 0x7e {
