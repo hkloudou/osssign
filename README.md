@@ -1,5 +1,10 @@
 # osssign
 
+[![最新版本](https://img.shields.io/github/v/release/hkloudou/osssign?sort=semver&logo=github&color=2563eb)](https://github.com/hkloudou/osssign/releases/latest)
+[![Go 版本](https://img.shields.io/github/go-mod/go-version/hkloudou/osssign?logo=go&logoColor=white&color=007D9C&label=Go)](https://github.com/hkloudou/osssign/blob/main/go.mod)
+[![无外部依赖](https://img.shields.io/badge/dependencies-0-238636)](https://pkg.go.dev/github.com/hkloudou/osssign?tab=imports)
+[![开放问题](https://img.shields.io/github/issues/hkloudou/osssign?color=238636)](https://github.com/hkloudou/osssign/issues)
+
 `github.com/hkloudou/osssign` 生成阿里云 OSS 签名版本 4（`OSS4-HMAC-SHA256`）的 URL 预签名请求。
 
 只依赖 Go 标准库，不依赖 Lake、Redis 或阿里云 SDK。签名在本地完成，程序可以自己上传，也可以把签名结果交给另一台设备上传。
