@@ -103,9 +103,27 @@ signed, err := osssign.Sign(
 
 ## 签名范围与选项
 
-**`GET`、`HEAD`、`DELETE` 不接受正文选项。** 传入 `WithBody`、`WithContentLength` 或 `WithContentMD5` 时，`Sign` 直接返回错误，不生成 URL。`WithBody(nil)` 和 `WithContentLength(0)` 也会报错。签发这三种请求时请省略这些选项。
+### 各 HTTP 方法允许的选项
 
-这是本库对 [GetObject](https://help.aliyun.com/zh/oss/developer-reference/getobject)、[HeadObject](https://help.aliyun.com/zh/oss/developer-reference/headobject) 和 [DeleteObject](https://help.aliyun.com/zh/oss/developer-reference/deleteobject) 的约定。例如，Go 的 [HTTP 客户端](https://go.dev/src/net/http/transfer.go) 会省略这些空请求的 `Content-Length: 0`，导致实际发送的请求缺少[签名要求的请求头](https://help.aliyun.com/zh/oss/developer-reference/add-signatures-to-urls)。用 `PUT` 上传空对象时仍可使用 `WithBody(nil)`。
+✅ 表示 `Sign` 允许该组合，选项值仍须通过校验。❌ 表示 `Sign` 直接报错，不生成 URL。
+
+| 选项 | PUT | GET | HEAD | DELETE |
+| :--- | :---: | :---: | :---: | :---: |
+| `WithBody(data)` | ✅ | ❌ | ❌ | ❌ |
+| `WithContentLength(n)` | ✅ | ❌ | ❌ | ❌ |
+| `WithContentMD5(b64)` | ✅ | ❌ | ❌ | ❌ |
+| `WithContentType(ct)` | ✅ | ✅ | ✅ | ✅ |
+| `WithForbidOverwrite()` | ✅ | ✅ | ✅ | ✅ |
+| `WithMeta(k, v)` | ✅ | ✅ | ✅ | ✅ |
+| `WithTTL(d)` | ✅ | ✅ | ✅ | ✅ |
+| `WithInternal()` | ✅ | ✅ | ✅ | ✅ |
+| `WithNow(t)` | ✅ | ✅ | ✅ | ✅ |
+
+对 [GET](https://help.aliyun.com/zh/oss/developer-reference/getobject)、[HEAD](https://help.aliyun.com/zh/oss/developer-reference/headobject) 和 [DELETE](https://help.aliyun.com/zh/oss/developer-reference/deleteobject)，即使传入 `WithBody(nil)` 或 `WithContentLength(0)` 也会报错。Go 的 [HTTP 客户端](https://go.dev/src/net/http/transfer.go) 会省略这些空请求的 `Content-Length: 0`，导致实际请求缺少[签名要求的请求头](https://help.aliyun.com/zh/oss/developer-reference/add-signatures-to-urls)。用 `PUT` 上传空对象时仍可使用 `WithBody(nil)`。
+
+表格只反映本库的签名规则。其他大写 HTTP 方法没有额外的选项限制。具体操作支持哪些请求头由 OSS 决定，例如禁止覆盖和写入元数据通常用于 `PUT`。
+
+### 选项与签名位置
 
 | 选项 | 固化的请求约束 | OSS V4 签名位置 |
 | :--- | :--- | :--- |
