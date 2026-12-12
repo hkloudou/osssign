@@ -414,51 +414,52 @@ func TestBodyOptionsMustAgree(t *testing.T) {
 	}
 }
 
-// brokenSeeker 能定位到末尾，但无法回到原位置。
-type brokenSeeker struct{ io.Reader }
-
-func (brokenSeeker) Seek(offset int64, whence int) (int64, error) {
-	if whence == io.SeekStart {
-		return 0, errors.New("cannot rewind")
+// tempFile 返回一个内容为 content、读取位置在 skip 处的临时文件。
+func tempFile(t *testing.T, content string, skip int64) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "body-*")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return 0, nil
+	t.Cleanup(func() { f.Close() })
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(skip, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
-// TestNewRequestBodyLength 验证 NewRequest 对文件、管道与内存 Reader 的长度判定。
+// TestNewRequestBodyLength 验证 NewRequest 对内存 Reader、文件与管道的长度判定。
 func TestNewRequestBodyLength(t *testing.T) {
 	ctx := context.Background()
-	file := func(content string, skip int64) *os.File {
-		t.Helper()
-		f, err := os.CreateTemp(t.TempDir(), "body-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { f.Close() })
-		if _, err := f.WriteString(content); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.Seek(skip, io.SeekStart); err != nil {
-			t.Fatal(err)
-		}
-		return f
+	const target = "https://bkt.oss-cn-hangzhou.aliyuncs.com/a.dat"
+	signedLength := func(key string, n int) Signed {
+		return Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{key: strconv.Itoa(n)}}
 	}
-	signedLength := func(key, value string) Signed {
-		return Signed{URL: "https://bkt.oss-cn-hangzhou.aliyuncs.com/a.dat", Method: http.MethodPut, Headers: map[string]string{key: value}}
+	unsigned := Signed{URL: target, Method: http.MethodPut}
+	pipe, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	unsigned := Signed{URL: "https://bkt.oss-cn-hangzhou.aliyuncs.com/a.dat", Method: http.MethodPut}
+	defer pipe.Close()
+	defer w.Close()
 
+	// 签入了长度：内存 Reader 当场核对，文件和其他流按已签名长度发送。
 	for _, tc := range []struct {
 		name   string
 		signed Signed
 		body   io.Reader
 		want   string // 期望发出的正文
 	}{
-		{"file_matches_signed_length", signedLength("Content-Length", "5"), file("hello", 0), "hello"},
-		{"file_rest_matches_signed_length", signedLength("Content-Length", "3"), file("hello", 2), "llo"},
-		{"file_without_signed_length", unsigned, file("hello", 0), "hello"},
-		{"lowercase_header_name", signedLength("content-length", "5"), io.LimitReader(strings.NewReader("hello"), 5), "hello"},
-		{"nil_for_signed_zero", signedLength("Content-Length", "0"), nil, ""},
-		{"empty_reader_for_signed_zero", signedLength("Content-Length", "0"), strings.NewReader(""), ""},
+		{"reader_matches", signedLength("Content-Length", 5), strings.NewReader("hello"), "hello"},
+		{"file_matches", signedLength("Content-Length", 5), tempFile(t, "hello", 0), "hello"},
+		{"rest_of_file_matches", signedLength("Content-Length", 3), tempFile(t, "hello", 2), "llo"},
+		{"lowercase_header_name", signedLength("content-length", 5), io.LimitReader(strings.NewReader("hello"), 5), "hello"},
+		{"nil_for_zero", signedLength("Content-Length", 0), nil, ""},
+		{"no_body_for_zero", signedLength("Content-Length", 0), http.NoBody, ""},
+		{"empty_reader_for_zero", signedLength("Content-Length", 0), strings.NewReader(""), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, err := tc.signed.NewRequest(ctx, tc.body)
@@ -481,29 +482,34 @@ func TestNewRequestBodyLength(t *testing.T) {
 		})
 	}
 
-	// 不读取就无法确定长度的流必须原样交给 net/http，不能被当作空正文。可定位却报告
-	// 剩余 0 字节的文件也在此列：/proc 下的文件大小恒为 0 却有内容。
-	pipe, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	// Linux 伪文件的 Seek 偏移量不反映可读长度：/proc 下报告 0，/sys 下报告 4096。
+	// 按实际内容的长度签名后必须能原样发出，不能被判为空正文或长度不符。
+	for _, path := range []string{"/proc/self/cmdline", "/sys/devices/system/cpu/online"} {
+		content, err := os.ReadFile(path)
+		if err != nil || len(content) == 0 {
+			continue // 非 Linux 或沙箱中不可读
+		}
+		t.Run(path, func(t *testing.T) {
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			req, err := signedLength("Content-Length", len(content)).NewRequest(ctx, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(req.Body); err != nil || !bytes.Equal(got, content) {
+				t.Errorf("body = %q, %v; want %q", got, err, content)
+			}
+		})
 	}
-	defer pipe.Close()
-	defer w.Close()
-	streams := map[string]io.Reader{"pipe": pipe, "empty_file": file("", 0), "file_at_end": file("hello", 9)}
-	if proc, err := os.Open("/proc/self/cmdline"); err == nil {
-		defer proc.Close()
-		streams["procfs_file"] = proc
-	}
-	for name, body := range streams {
+
+	// 没有签入长度：文件和管道原样交给 net/http，不设置长度，也不替换正文。
+	for name, body := range map[string]io.Reader{"pipe": pipe, "file": tempFile(t, "hello", 0), "empty_file": tempFile(t, "", 0)} {
 		req, err := unsigned.NewRequest(ctx, body)
 		if err != nil || req.ContentLength != 0 || req.Body == nil || req.Body == http.NoBody {
-			t.Errorf("%s must stay a stream of unknown length: %v", name, err)
-			continue
-		}
-		if name == "procfs_file" {
-			if got, err := io.ReadAll(req.Body); err != nil || len(got) == 0 {
-				t.Errorf("procfs content was dropped: %q, %v", got, err)
-			}
+			t.Errorf("unsigned %s must stay a stream of unknown length: %v", name, err)
 		}
 	}
 
@@ -512,15 +518,16 @@ func TestNewRequestBodyLength(t *testing.T) {
 		signed Signed
 		body   io.Reader
 	}{
-		{"file_longer_than_signed", signedLength("Content-Length", "3"), file("hello", 0)},
-		{"file_shorter_than_signed", signedLength("Content-Length", "9"), file("hello", 0)},
-		{"file_for_signed_zero", signedLength("Content-Length", "0"), file("hello", 0)},
-		{"empty_file_for_signed_zero", signedLength("Content-Length", "0"), file("", 0)},
-		{"pipe_for_signed_zero", signedLength("Content-Length", "0"), pipe},
-		{"position_cannot_be_restored", unsigned, brokenSeeker{strings.NewReader("hello")}},
-		{"non_numeric_length", signedLength("Content-Length", "abc"), nil},
-		{"non_canonical_length", signedLength("Content-Length", "05"), nil},
-		{"negative_length", signedLength("content-length", "-1"), nil},
+		{"reader_longer_than_signed", signedLength("Content-Length", 3), strings.NewReader("hello")},
+		{"reader_shorter_than_signed", signedLength("Content-Length", 9), strings.NewReader("hello")},
+		{"nil_for_signed_length", signedLength("Content-Length", 3), nil},
+		{"reader_for_signed_zero", signedLength("Content-Length", 0), strings.NewReader("hello")},
+		{"file_for_signed_zero", signedLength("Content-Length", 0), tempFile(t, "hello", 0)},
+		{"empty_file_for_signed_zero", signedLength("Content-Length", 0), tempFile(t, "", 0)},
+		{"pipe_for_signed_zero", signedLength("Content-Length", 0), pipe},
+		{"non_numeric_length", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Length": "abc"}}, nil},
+		{"non_canonical_length", Signed{URL: target, Method: http.MethodPut, Headers: map[string]string{"Content-Length": "05"}}, nil},
+		{"negative_length", signedLength("content-length", -1), nil},
 		{"invalid_url", Signed{URL: "://", Method: http.MethodPut}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,8 +538,8 @@ func TestNewRequestBodyLength(t *testing.T) {
 	}
 }
 
-// TestStreamLengthEnforcedOnTheWire 验证长度未知的流在 HTTP/1.1 与 HTTP/2 下行为一致：
-// 恰好等于签名长度时上传成功；更长、更短或中途出错时，服务端都收不到完整正文。
+// TestStreamLengthEnforcedOnTheWire 验证文件和其他长度未知的流在 HTTP/1.1 与 HTTP/2 下
+// 行为一致：恰好等于签名长度时上传成功；更长、更短或中途出错时，服务端都收不到完整正文。
 func TestStreamLengthEnforcedOnTheWire(t *testing.T) {
 	stream := func(parts ...string) io.Reader {
 		readers := make([]io.Reader, len(parts))
@@ -548,6 +555,10 @@ func TestStreamLengthEnforcedOnTheWire(t *testing.T) {
 			complete bool
 		}{
 			{"exact", stream("hel", "lo"), true},
+			{"exact_file", tempFile(t, "hello", 0), true},
+			{"longer_file", tempFile(t, "helloWORLD", 0), false},
+			{"shorter_file", tempFile(t, "hel", 0), false},
+			{"empty_file", tempFile(t, "", 0), false},
 			{"longer", stream("hel", "lo", "WORLD"), false},
 			{"longer_in_one_read", io.LimitReader(strings.NewReader("helloWORLD"), 10), false},
 			{"shorter", stream("hel"), false},

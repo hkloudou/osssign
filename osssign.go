@@ -79,14 +79,17 @@ type Signed struct {
 }
 
 // NewRequest 根据签名结果构造一个可直接交给 http.Client.Do 的 *http.Request。
+// 本方法不读取 body。签入了长度时：
 //
-// 本方法不读取 body。内存中的 Reader 和可定位的流（如 *os.File）在这里就能得到剩余
-// 长度：与已签名长度不符时直接返回错误，否则写入 req.ContentLength。管道等其他流
-// 只有在签入了长度时才有长度可用。
+//   - nil、http.NoBody 和内存 Reader（*bytes.Reader、*bytes.Buffer、*strings.Reader）的
+//     长度是确定的，与已签名长度不符时直接返回错误。
+//   - 文件、管道等其他流按已签名长度发送，并在发送过程中核对：实际字节数更多或更少，
+//     请求都会在发完之前中止，HTTP/1.1 与 HTTP/2 下服务端都收不到完整正文。
+//   - 已签名长度为 0 时只接受 nil、http.NoBody 或空的内存 Reader。
 //
-// 文件和其他流还会在发送时核对：实际字节数与长度不符的请求会在发完之前中止，
-// HTTP/1.1 与 HTTP/2 下服务端都收不到完整正文。已签名长度为 0 时只接受 nil、
-// http.NoBody 或空的内存 Reader，传入文件或其他流会返回错误。
+// 没有签入长度时正文原样交给 net/http：文件和其他流在 HTTP/1.1 下走 chunked，在
+// HTTP/2 下不带 content-length。需要明确的 Content-Length 时请用 WithContentLength
+// 或 WithBody 把长度签进去。
 func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, s.Method, s.URL, body)
 	if err != nil {
@@ -106,81 +109,38 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 			}
 		}
 	}
-	length, err := bodyLength(req, body)
-	if err != nil {
-		return nil, err
+	if signed < 0 {
+		return req, nil
 	}
+
+	// http.NewRequestWithContext 只认识三种内存 Reader，其余的 body 一律把 ContentLength
+	// 留为 0。Body 非空而 ContentLength 为 0，就是 net/http 所说的“长度未知”：HTTP/1.1
+	// 改走 chunked，HTTP/2 不带 content-length，已签名的 Content-Length 都发不出去。
+	//
+	// 这里不用 Seek 去探测 *os.File 的长度。曾经这样做过，想让文件的长度不符在构造请求
+	// 时就报错，结果证明偏移量不是可靠的字节数。Linux 的伪文件与普通文件有相同的文件
+	// 模式，Seek(0, io.SeekEnd) 却不反映可读长度：
+	//
+	//   - /proc/self/cmdline 报告 0，实际有内容。把它当作空正文会静默上传一个空对象。
+	//   - /sys/devices/system/cpu/online 报告 4096，实际只有 4 字节。按正确的 4 字节签名
+	//     反而会被判为长度不符而拒绝。
+	//
+	// 两种情况都无法在不读取的前提下与普通文件区分。所以文件和管道一样按未知长度处理，
+	// 以签名为准，由 exactReader 在发送时核对。长度不符仍然会被拦下，只是报错的时机从
+	// 构造请求推迟到了发送；net/http 自己也不探测 *os.File 的长度。
+	unknown := req.Body != nil && req.Body != http.NoBody && req.ContentLength == 0
 	switch {
-	case signed >= 0 && length >= 0 && length != signed:
-		// 两个长度都已知且不相等：发出去必然失败，在这里报错最清楚。
-		return nil, fmt.Errorf("osssign: body length %d does not match signed length %d", length, signed)
-	case signed == 0 && length < 0:
-		// 签的是空正文，传入的却是长度未知的流。req.ContentLength 为 0 而 Body 非空时，
-		// net/http 把它解释为“长度未知”：HTTP/1.1 改走 chunked，HTTP/2 不带
-		// content-length，两种情况都发不出已签名的 Content-Length: 0。要确认流是空的
-		// 只能去读它，所以直接拒绝。
+	case unknown && signed == 0:
+		// 签的是空正文，传入的却是长度未知的流。要确认它是空的只能去读，所以直接拒绝。
 		return nil, errors.New("osssign: signed length is zero; pass nil or http.NoBody for an empty upload")
-	case signed > 0:
-		// 流的长度未知时以签名为准，发送过程中由 exactReader 核对。
-		length = signed
-	}
-	// req.ContentLength == 0 说明 net/http 自己不知道这个正文的长度（文件、管道等）。
-	// 不替它设置的话，HTTP/1.1 会改走 chunked，HTTP/2 不带 content-length，已签名的
-	// Content-Length 都发不出去。内存 Reader 的长度由 net/http 保证，不需要再包一层。
-	if length > 0 && req.ContentLength == 0 {
-		req.Body = &exactReader{ReadCloser: req.Body, left: length}
-		req.ContentLength = length
+	case unknown:
+		req.Body = &exactReader{ReadCloser: req.Body, left: signed}
+		req.ContentLength = signed
+	case req.ContentLength != signed:
+		// nil、http.NoBody 和内存 Reader 的长度是确定的：发出去必然失败，在这里报错最清楚。
+		return nil, fmt.Errorf("osssign: body length %d does not match signed length %d", req.ContentLength, signed)
 	}
 	return req, nil
-}
-
-// bodyLength 返回 body 尚未读取的字节数；不读取流就无法得知时返回 -1。
-//
-// 为什么要探测可定位的流：http.NewRequestWithContext 只认识 *bytes.Buffer、
-// *bytes.Reader 和 *strings.Reader，对 *os.File 一律把 ContentLength 留为 0。只依赖
-// 它会有两个问题：
-//
-//   - 签入了长度时，文件大小不符（包括空文件）无法在构造请求时发现，要到发送时才暴露。
-//   - 没有签入长度时，文件在 HTTP/1.1 下走 chunked，在 HTTP/2 下不带 content-length。
-//     带上明确的 Content-Length 是对象存储普遍接受的上传方式，官方 SDK 也是这样探测的。
-//
-// 为什么剩余 0 字节也算未知：最初的实现把“可定位且剩余 0 字节”当作空正文，换成
-// http.NoBody 发送。但 Linux 的 /proc 文件不遵守这个约定，例如 /proc/self/cmdline 的
-// Seek(0, io.SeekEnd) 返回 0、Stat 报告大小 0、文件模式还是普通文件，实际却能读出
-// 内容。把它当作空正文会静默上传一个空对象而不报任何错。偏移量和文件模式都无法把它
-// 与真正的空文件区分开，要区分只能去读，所以只信任正数的剩余长度。代价是真正的空
-// 文件不会被识别为空：已签名长度为 0 时传入空文件会报错，需要改传 nil 或 http.NoBody。
-//
-// 报告了错误的正数大小的伪文件（如 sysfs）不会造成静默错误：发送时 exactReader 会
-// 发现实际内容与长度不符并中止请求。
-func bodyLength(req *http.Request, body io.Reader) (int64, error) {
-	if req.Body == nil || req.Body == http.NoBody {
-		// 传入 nil、http.NoBody 或空的内存 Reader（net/http 会把后者换成 NoBody）。
-		return 0, nil
-	}
-	if req.ContentLength > 0 {
-		return req.ContentLength, nil // net/http 已识别的内存 Reader
-	}
-	seeker, ok := body.(io.Seeker)
-	if !ok {
-		return -1, nil
-	}
-	cur, err := seeker.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return -1, nil // 管道也是 *os.File，但不可定位
-	}
-	end, err := seeker.Seek(0, io.SeekEnd)
-	if err != nil {
-		return -1, nil
-	}
-	if _, err := seeker.Seek(cur, io.SeekStart); err != nil {
-		// 读取位置已经移到末尾又回不去，继续发送只会发出错误的内容。
-		return 0, fmt.Errorf("osssign: restore body position: %w", err)
-	}
-	if end <= cur {
-		return -1, nil
-	}
-	return end - cur, nil
 }
 
 // exactReader 只交出恰好 left 字节，源更长或更短都报错，让请求在发完之前中止。
@@ -230,12 +190,12 @@ func (e *exactReader) Read(p []byte) (int, error) {
 		// io.ReadFull 会重试合法的 (0, nil) 读取，直到读到 1 字节或源报告结束。
 		var extra [1]byte
 		if _, err := io.ReadFull(e.ReadCloser, extra[:]); err == nil {
-			return 0, errors.New("osssign: body is longer than the signed or detected length")
+			return 0, errors.New("osssign: body is longer than the signed length")
 		} else if err != io.EOF {
 			return 0, err // 确认不了源是否结束，就不能把最后一段交出去
 		}
 	case e.left > 0 && err == io.EOF:
-		err = fmt.Errorf("osssign: body ended %d bytes short of the signed or detected length", e.left)
+		err = fmt.Errorf("osssign: body ended %d bytes short of the signed length", e.left)
 	}
 	return n, err
 }
