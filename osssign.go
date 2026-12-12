@@ -525,6 +525,56 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 // 签名；其他要固化的请求头（如 Content-Length）还须同时列入 x-oss-additional-headers
 // 查询参数与 CanonicalRequest 的 AdditionalHeaders 行。HashedPayload 在 OSS V4 URL
 // 签名中固定为 UNSIGNED-PAYLOAD。
+//
+// # 对照的官方实现
+//
+// 签名算法逐步对照阿里云官方 Go SDK github.com/aliyun/alibabacloud-oss-go-sdk-v2
+// v1.6.2 的 oss/signer/v4.go。该文件各步骤的行号与本库的对应位置如下：
+//
+//	v4.go 行号  SDK 中的内容                          本库
+//	19-27       日期格式、算法名、UNSIGNED-PAYLOAD    signQuery 中的字面量
+//	29-40       noEscape：不做编码的字符集            escape
+//	50-61       escapePath                            escape、escapePath
+//	63-70       isDefaultSignedHeader                 isDefaultSignedHeader
+//	72-85       getCommonAdditionalHeaders            signQuery 的 addList
+//	90-107      calcStringToSign                      signQuery 的 toSign
+//	109-209     calcCanonicalRequest                  signQuery 的 canonical
+//	  121-129     CanonicalURI
+//	  131-157     CanonicalQuery
+//	  159-185     CanonicalHeaders
+//	  187-193     AdditionalHeaders、HashedPayload
+//	211-213     buildScope                            signQuery 的 scope
+//	215-241     calcSignature                         signQuery 末尾的 HMAC 循环
+//	302-358     authQuery：URL 预签名的入口           Sign、signQuery
+//
+// 输入校验对照 oss/validation.go（12-19 地域，34-54 bucket，70-84 方法），7 天的有效期
+// 上限对照 oss/client_presign.go:159。
+//
+// # 写法与 SDK 不同、结果相同的地方
+//
+//   - 百分号编码。SDK 查表逐字节处理；escape 借用 url.QueryEscape 再做替换。两者输出
+//     逐字节相同，由 TestEscapeMatchesSDK 对照 SDK 的原实现验证。
+//   - CanonicalQuery。SDK 把参数放进 url.Values，Encode 之后再按 "&" 拆开、按参数名
+//     排序重拼（131-157）；这里参数固定为六个，直接按参数名顺序写一次。SDK 对空值
+//     省略 "="，这里没有空值的参数。
+//   - URL 中参数的顺序。SDK 加上签名后把整个查询串重新 Encode（354-355），
+//     x-oss-signature 排在 x-oss-signature-version 之前；这里把签名追加在末尾。
+//     服务端按参数名取值，顺序不影响验签。
+//   - 附加签名头。SDK 只保留请求里确实带了的那些（79 行）；Sign 列出 content-length
+//     时一定同时生成了 Content-Length，所以这里不再检查。
+//   - 请求头的值。SDK 把同名的多个值用 "," 连接（176-183）；Signed.Headers 每个头
+//     只有一个值。
+//   - HashedPayload。SDK 允许用 x-oss-content-sha256 覆盖（190-193），URL 预签名时
+//     不设置这个头；这里固定为 UNSIGNED-PAYLOAD。
+//   - 有效期。SDK 用过期时刻减去当前时刻得到秒数（316 行）；这里直接取 ttl 的整秒数。
+//
+// # 有意比 SDK 更严格的地方
+//
+// SDK 是通用客户端，这里只签四种对象操作，所以拒绝了一些 SDK 接受的输入。每一条的
+// 原因写在对应的代码旁：方法白名单与上传约束只允许 PUT（见 Sign），对象键的长度、
+// 开头字符和 "."、".." 路径段（见 Sign），请求头取值限制为可打印 ASCII（见
+// validHeaderValue），正文选项之间的矛盾（见 setLength 和 Sign），STS 凭证的 12 小时
+// 上限（见 MaxSTSTTL）。
 func signQuery(method, bucket, path string, cfg Config, headers map[string]string, additional []string, ttl time.Duration, now time.Time) string {
 	now = now.UTC()
 	day := now.Format("20060102")
@@ -603,6 +653,7 @@ func signQuery(method, bucket, path string, cfg Config, headers map[string]strin
 	return query.String() + "&x-oss-signature=" + hex.EncodeToString(mac)
 }
 
+// isDefaultSignedHeader 报告小写的头名称是否默认参与签名，与 SDK v4.go:63-70 相同。
 func isDefaultSignedHeader(low string) bool {
 	return low == "content-type" || low == "content-md5" || strings.HasPrefix(low, "x-oss-")
 }
@@ -633,11 +684,24 @@ func validHeaderValue(s string) bool {
 }
 
 // escape 对除 RFC 3986 非保留字符（字母、数字和 "-_.~"）外的所有字节做大写百分号编码。
+// 输出与 SDK 的 escapePath(s, true)（v4.go:50-61，字符集见 29-40）逐字节相同。
+//
+// 写法不同：SDK 查表逐字节处理，这里借用 url.QueryEscape。它不编码的字符集恰好也是
+// 字母、数字和 "-_.~"，唯一的区别是把空格编码成 "+"，所以把 "+" 换回 "%20"。字面的
+// "+" 已经被编码成 "%2B"，不会被误换。
+//
+// 性能上两种写法各有快慢，差别都在 1 微秒以内：纯 ASCII 的键 SDK 的写法更快，含中文
+// 等需要大量编码的键这里更快（SDK 每个字节调用一次 fmt.Fprintf）。相对一次签名约
+// 10 微秒的总耗时可以忽略，选这种写法只是因为它短。
 func escape(s string) string {
 	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 // escapePath 对对象键做百分号编码，保留路径分隔符 "/"。
+// 输出与 SDK 的 escapePath(key, false)（v4.go:50-61）逐字节相同。
+//
+// 把 "%2F" 换回 "/" 不会误伤键里本来就有的 "%2F"：其中的 "%" 已先被编码成 "%25"，
+// 结果是 "%252F"，不含 "%2F" 这个子串。
 func escapePath(key string) string {
 	return strings.ReplaceAll(escape(key), "%2F", "/")
 }

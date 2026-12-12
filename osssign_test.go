@@ -153,6 +153,68 @@ func TestSignMatchesOfficialSDK(t *testing.T) {
 	}
 }
 
+// sdkEscapePath 照抄阿里云官方 Go SDK github.com/aliyun/alibabacloud-oss-go-sdk-v2
+// v1.6.2 的 oss/signer/v4.go：字符集来自 29-40 行的 noEscape（原文是在 init 里填好的
+// 查找表，这里写成等价的判断），函数体来自 50-61 行的 escapePath。它只用作
+// TestEscapeMatchesSDK 的参照，不要改动。
+func sdkEscapePath(path string, encodeSep bool) string {
+	noEscape := func(c byte) bool {
+		return (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' ||
+			c == '.' ||
+			c == '_' ||
+			c == '~'
+	}
+	var buf bytes.Buffer
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if noEscape(c) || (c == '/' && !encodeSep) {
+			buf.WriteByte(c)
+		} else {
+			fmt.Fprintf(&buf, "%%%02X", c)
+		}
+	}
+	return buf.String()
+}
+
+// TestEscapeMatchesSDK 验证 escape 和 escapePath 与 SDK 的查表实现输出逐字节相同。
+// 两者写法不同：这里借用 url.QueryEscape 再做两次替换，所以除了穷举单字节和双字节，
+// 还专门覆盖可能被替换误伤的组合（键里本来就有的 "+"、"%2F"、"%2f"、"%252F" 等）。
+func TestEscapeMatchesSDK(t *testing.T) {
+	check := func(s string) {
+		if got, want := escape(s), sdkEscapePath(s, true); got != want {
+			t.Fatalf("escape(%q) = %q, SDK gives %q", s, got, want)
+		}
+		if got, want := escapePath(s), sdkEscapePath(s, false); got != want {
+			t.Fatalf("escapePath(%q) = %q, SDK gives %q", s, got, want)
+		}
+	}
+	for i := 0; i < 256; i++ {
+		check(string([]byte{byte(i)}))
+		for j := 0; j < 256; j++ {
+			check(string([]byte{byte(i), byte(j)}))
+		}
+	}
+	// 由这些字符组成的、长度不超过 5 的所有字符串。
+	const alphabet = "%2Ff/5 +"
+	var all func(prefix string, depth int)
+	all = func(prefix string, depth int) {
+		check(prefix)
+		if depth == 0 {
+			return
+		}
+		for i := 0; i < len(alphabet); i++ {
+			all(prefix+alphabet[i:i+1], depth-1)
+		}
+	}
+	all("", 5)
+	for _, s := range []string{"dir/中文 a+b~1.json", "emoji😀", "a//b", "100%/x", "\x00\xff", strings.Repeat("中", 341)} {
+		check(s)
+	}
+}
+
 // TestSignOrdersHeadersByName 验证元数据键名前缀重叠时按头名称（而非 "name:value" 整行）排序，
 // 结果与阿里云官方 Go SDK 完全一致。
 func TestSignOrdersHeadersByName(t *testing.T) {
