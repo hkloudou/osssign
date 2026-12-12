@@ -46,6 +46,9 @@ const (
 	MaxSTSTTL = 12 * time.Hour
 
 	metaPrefix = "x-oss-meta-"
+
+	// emptyMD5 是空正文的 Content-MD5，即 ContentMD5(nil)。
+	emptyMD5 = "1B2M2Y8AsgTpgAmY7PhCfg=="
 )
 
 var (
@@ -99,8 +102,15 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 	// 服务后，键名可能被网关改成小写的 "content-length"。按固定写法查找会漏掉它，于是
 	// 不设置 req.ContentLength；而 net/http 发请求时只看 req.ContentLength，不看
 	// req.Header 里的 Content-Length，结果是已签名的头没有发出，OSS 返回 403。
+	//
+	// 同一个头不能以不同的大小写出现两次。Sign 生成的 Headers 不会这样，但 Signed 可能
+	// 来自外部的 JSON：同时带有 "Content-Length" 和 "content-length" 时，map 的遍历顺序
+	// 是随机的，最终采用哪个值每次运行都可能不同。
 	signed := int64(-1)
 	for k, v := range s.Headers {
+		if _, dup := req.Header[http.CanonicalHeaderKey(k)]; dup {
+			return nil, fmt.Errorf("osssign: header %q appears more than once", k)
+		}
 		req.Header.Set(k, v)
 		if strings.EqualFold(k, "Content-Length") {
 			signed, err = strconv.ParseInt(v, 10, 64)
@@ -166,6 +176,7 @@ func (s Signed) NewRequest(ctx context.Context, body io.Reader) (*http.Request, 
 //
 //   - 读满 left 字节时先预读 1 字节确认源已结束。源更长就返回错误，并扣下刚读到的
 //     最后一段不交出去，服务端收到的正文不完整，不会写入对象。
+//   - 源在交出最后一段的同时报告错误时，同样扣下最后一段。
 //   - 源在读满之前结束时把 io.EOF 换成明确的错误，HTTP/2 下也会取消流。
 //
 // 预读会一直等到源给出数据或结束。这与 net/http 自身的行为相同（HTTP/2 同样预读，
@@ -185,19 +196,35 @@ func (e *exactReader) Read(p []byte) (int, error) {
 	}
 	n, err := e.ReadCloser.Read(p)
 	e.left -= int64(n)
-	switch {
-	case e.left == 0 && err == nil:
-		// io.ReadFull 会重试合法的 (0, nil) 读取，直到读到 1 字节或源报告结束。
-		var extra [1]byte
-		if _, err := io.ReadFull(e.ReadCloser, extra[:]); err == nil {
-			return 0, errors.New("osssign: body is longer than the signed length")
-		} else if err != io.EOF {
-			return 0, err // 确认不了源是否结束，就不能把最后一段交出去
+	if e.left > 0 {
+		if err == io.EOF {
+			err = fmt.Errorf("osssign: body ended %d bytes short of the signed length", e.left)
 		}
-	case e.left > 0 && err == io.EOF:
-		err = fmt.Errorf("osssign: body ended %d bytes short of the signed length", e.left)
+		return n, err
 	}
-	return n, err
+
+	// 读满了。只有确认源在这里正常结束，才能把最后一段交出去：net/http 发送正文用的
+	// io.Copy 先写出读到的字节，再看错误，所以只要返回 n > 0，这些字节就已经在去往
+	// 服务端的路上，随后的错误拦不住一个已经完整的正文。
+	//
+	// 源的最后一次 Read 有三种合法的返回，都必须落到下面的判断里：
+	//
+	//   - (n, nil)：还不知道源是否结束，预读 1 字节。io.ReadFull 会重试合法的 (0, nil)
+	//     读取，直到读到数据或源报告结束。读到数据说明源比签名长度长。
+	//   - (n, io.EOF)：源正好在这里结束。
+	//   - (n, 其他错误)：源在交出最后一块的同时报告失败，带尾部校验的解密或解压流
+	//     就是这样。最初只处理了前两种，这一种被原样返回，HTTP/1.1 下服务端照样
+	//     收到完整正文并可能写入对象，调用方却得到错误。
+	if err == nil {
+		var extra [1]byte
+		if _, err = io.ReadFull(e.ReadCloser, extra[:]); err == nil {
+			return 0, errors.New("osssign: body is longer than the signed length")
+		}
+	}
+	if err != io.EOF {
+		return 0, err
+	}
+	return n, io.EOF
 }
 
 // Option 配置一次签名的附加约束。
@@ -427,6 +454,13 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 	}
 	if o.err != nil {
 		return Signed{}, o.err
+	}
+	// 长度和摘要分别指定时，setLength 和 setMD5 各自只被调用一次，发现不了两者之间的
+	// 矛盾。空正文的 MD5 是唯一确定的，所以“长度为 0”与“摘要是空正文的摘要”必须同时
+	// 成立或同时不成立，否则签出的 URL 不存在能通过校验的正文。长度大于 0 时两者是否
+	// 相符只有拿到正文才知道，这里无法检查。
+	if o.hasContentLen && o.hasContentMD5 && (o.contentLength == 0) != (o.contentMD5 == emptyMD5) {
+		return Signed{}, fmt.Errorf("osssign: content length %d contradicts Content-MD5 %q", o.contentLength, o.contentMD5)
 	}
 	// 上传约束只能签进 PUT。它们在 OSS V4 中都参与签名，签进 GET、HEAD 或 DELETE 后：
 	//

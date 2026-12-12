@@ -113,11 +113,11 @@ signed, err := osssign.Sign(
 | `*bytes.Reader`、`*bytes.Buffer`、`*strings.Reader` | 长度已知。与已签名长度不符时 `NewRequest` 直接报错 |
 | 文件、管道、`io.LimitReader` 等其他流 | 按已签名长度发送，并在发送过程中核对。已签名长度为 0 时直接报错，上传空对象请传 `nil` 或 `http.NoBody` |
 
-发送过程中的核对是指：实际字节数比已签名长度多或少，请求都会在发完之前中止并返回错误。HTTP/1.1 和 HTTP/2 下 OSS 都收不到完整正文，不会留下被截断的对象。
+发送过程中的核对是指：实际字节数比已签名长度多或少，或者源在读取中报告错误，请求都会在发完之前中止并返回错误。HTTP/1.1 和 HTTP/2 下 OSS 都收不到完整正文，不会留下被截断的对象。
 
 文件的长度不在构造请求时检查。Linux 的 `/proc`、`/sys` 伪文件报告的大小与可读内容不符（前者恒为 0，后者常为 4096），用 `Seek` 探测会把有内容的文件当成空正文，或把正确签名的上传判为长度不符。
 
-没有签入长度时，`NewRequest` 把正文原样交给 `net/http`：内存 Reader 带 `Content-Length`，文件和其他流在 HTTP/1.1 下走 chunked，在 HTTP/2 下不带 `content-length`。需要明确的 `Content-Length` 时，请把长度签进去。
+没有签入长度时，`NewRequest` 把正文原样交给 `net/http`：内存 Reader 带 `Content-Length`，文件和其他流在 HTTP/1.1 下走 chunked，在 HTTP/2 下不带 `content-length`。需要明确的 `Content-Length` 时，请把长度签进去；不想签入长度时，也可以在拿到请求后自行设置 `req.ContentLength`。
 
 ## 签名范围与选项
 
@@ -141,7 +141,10 @@ signed, err := osssign.Sign(
 
 前六项是上传约束，只对 `PUT` 有意义。把它们签进 [GET](https://help.aliyun.com/zh/oss/developer-reference/getobject)、[HEAD](https://help.aliyun.com/zh/oss/developer-reference/headobject) 或 [DELETE](https://help.aliyun.com/zh/oss/developer-reference/deleteobject) 的 URL 有两个后果：请求方必须带上这些头，浏览器直接打开链接或普通的下载请求会返回 403；即使带上了，OSS 在下载和删除时也不会用它们校验任何东西。正文选项还有一层问题：即使传入 `WithBody(nil)` 或 `WithContentLength(0)`，Go 的 [HTTP 客户端](https://go.dev/src/net/http/transfer.go) 也不会为这些方法发送 `Content-Length: 0`，实际请求会缺少[签名要求的请求头](https://help.aliyun.com/zh/oss/developer-reference/add-signatures-to-urls)。用 `PUT` 上传空对象时仍可使用 `WithBody(nil)`。
 
-正文选项重复指定时，前后的值必须一致。例如 `WithBody([]byte("hello"))` 之后再传 `WithContentLength(100)` 会报错，因为不存在能同时满足两项约束的正文。
+正文选项之间不能互相矛盾，否则 `Sign` 报错，因为不存在能同时满足这些约束的正文：
+
+- 重复指定时前后的值必须一致。例如 `WithBody([]byte("hello"))` 之后再传 `WithContentLength(100)` 会报错。
+- 长度为 0 与“摘要是空正文的摘要”必须同时成立。例如 `WithContentLength(0)` 加上非空数据的 `WithContentMD5` 会报错。
 
 ### 选项与签名位置
 
