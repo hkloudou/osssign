@@ -293,6 +293,34 @@ func TestValidationRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestSignRejectsBodyOptionsForBodylessMethods(t *testing.T) {
+	cfg := Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"}
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			if _, err := Sign(method, cfg, "bkt", "test.dat", WithTTL(time.Minute)); err != nil {
+				t.Fatalf("signing without body options: %v", err)
+			}
+			for _, tc := range []struct {
+				name string
+				opt  Option
+			}{
+				{"empty_body", WithBody(nil)},
+				{"body", WithBody([]byte("data"))},
+				{"zero_length", WithContentLength(0)},
+				{"length", WithContentLength(4)},
+				{"md5", WithContentMD5(ContentMD5([]byte("data")))},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					signed, err := Sign(method, cfg, "bkt", "test.dat", tc.opt)
+					if err == nil || !strings.Contains(err.Error(), method) || signed.URL != "" {
+						t.Fatalf("expected a %s validation error and no URL, got %v (URL present: %t)", method, err, signed.URL != "")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestSigningLimits(t *testing.T) {
 	cfg := Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"}
 	key := strings.Repeat("中", 341)

@@ -146,7 +146,8 @@ func WithTTL(d time.Duration) Option {
 }
 
 // WithContentLength 把 Content-Length 签进 URL（通过 x-oss-additional-headers=content-length）。
-// 上传时缺少该头、改了长度或实际传输字节数不符都会被 OSS 拒绝。
+// 它约束请求头中声明的长度。若源数据更长，OSS 仍可能只保存声明长度的前缀。
+// 需要校验内容时，请同时签入预期的 Content-MD5。
 func WithContentLength(n int64) Option {
 	return func(o *options) {
 		if n < 0 {
@@ -253,6 +254,8 @@ func WithNow(t time.Time) Option {
 }
 
 // Sign 生成针对 bucket 内对象 key 的 OSS V4 预签名请求。
+// GET、HEAD、DELETE 不接受 WithBody、WithContentLength 和 WithContentMD5，
+// 即使指定空正文或零长度也会返回错误。
 func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed, error) {
 	if !methodRegex.MatchString(method) {
 		return Signed{}, fmt.Errorf("osssign: invalid HTTP method %q", method)
@@ -284,6 +287,12 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 	}
 	if o.err != nil {
 		return Signed{}, o.err
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodDelete:
+		if o.hasContentLen || o.hasContentMD5 {
+			return Signed{}, fmt.Errorf("osssign: %s does not support WithBody, WithContentLength or WithContentMD5", method)
+		}
 	}
 	if cfg.SecurityToken != "" && o.ttl > maxSTSTTL {
 		return Signed{}, errors.New("osssign: ttl must not exceed 12h with STS credentials")

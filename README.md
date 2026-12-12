@@ -103,12 +103,16 @@ signed, err := osssign.Sign(
 
 ## 签名范围与选项
 
+**`GET`、`HEAD`、`DELETE` 不接受正文选项。** 传入 `WithBody`、`WithContentLength` 或 `WithContentMD5` 时，`Sign` 直接返回错误，不生成 URL。`WithBody(nil)` 和 `WithContentLength(0)` 也会报错。签发这三种请求时请省略这些选项。
+
+这是本库对 [GetObject](https://help.aliyun.com/zh/oss/developer-reference/getobject)、[HeadObject](https://help.aliyun.com/zh/oss/developer-reference/headobject) 和 [DeleteObject](https://help.aliyun.com/zh/oss/developer-reference/deleteobject) 的约定。例如，Go 的 [HTTP 客户端](https://go.dev/src/net/http/transfer.go) 会省略这些空请求的 `Content-Length: 0`，导致实际发送的请求缺少[签名要求的请求头](https://help.aliyun.com/zh/oss/developer-reference/add-signatures-to-urls)。用 `PUT` 上传空对象时仍可使用 `WithBody(nil)`。
+
 | 选项 | 固化的请求约束 | OSS V4 签名位置 |
 | :--- | :--- | :--- |
 | `WithForbidOverwrite()` | `x-oss-forbid-overwrite: true`（禁止覆盖同名对象） | `CanonicalHeaders` 默认必签 |
 | `WithContentType(ct)` | `Content-Type` | `CanonicalHeaders` 默认必签 |
 | `WithContentMD5(b64)` | `Content-MD5`（锁定请求体 128-bit MD5 的 Base64） | `CanonicalHeaders` 默认必签 |
-| `WithContentLength(n)` | `Content-Length`（锁定精确字节长度） | `CanonicalHeaders` + `x-oss-additional-headers=content-length` |
+| `WithContentLength(n)` | `Content-Length`（锁定请求头声明的字节数） | `CanonicalHeaders` + `x-oss-additional-headers=content-length` |
 | `WithBody(data)` | 等价于同时指定 `WithContentMD5` + `WithContentLength` | 同上 |
 | `WithMeta(k, v)`（可多个） | `x-oss-meta-{k}: {v}`（对象用户元数据） | `CanonicalHeaders` 默认必签 |
 | `WithTTL(d)` | `x-oss-expires`（默认 15 分钟，最短 1 秒，长期凭证最长 7 天，STS 最长 12 小时，且受凭证过期时间限制） | `CanonicalQuery` |
@@ -117,6 +121,7 @@ signed, err := osssign.Sign(
 
 ## 已知边界
 
-- **OSS V4 的 `UNSIGNED-PAYLOAD`**：阿里云 OSS V4 目前要求 `CanonicalRequest` 末行的 `HashedPayload` 固定为 `UNSIGNED-PAYLOAD`；固定请求体通过签入 `Content-MD5` 与 `Content-Length` 实现——改头或漏头会触发 `403 SignatureDoesNotMatch`，改内容会触发 `400 BadDigest`。
+- **上传长度和内容校验。** OSS V4 预签名使用 `UNSIGNED-PAYLOAD`。只签入 `Content-Length` 时，若声明 100 字节但源数据有 120 字节，OSS 仍可能成功创建只含前 100 字节的对象。`NewRequest` 会拒绝已知的长度不匹配，但不会预读未知长度的流。需要校验内容时，请用 `WithBody` 或同时签入可信的完整正文 MD5 和长度。详见 [PutObject](https://help.aliyun.com/zh/oss/developer-reference/putobject)。
+- **用户元数据。** 单个对象的用户元数据总大小[不能超过 8 KB](https://help.aliyun.com/zh/oss/developer-reference/putobject)。`Sign` 不累计检查这个上限。通过 JSON 传递 `Signed` 时，请使用有效的 UTF-8 请求头值，否则 [Go 的 JSON 编码器](https://pkg.go.dev/encoding/json#Marshal)会替换非法字节，导致上传时的请求头与签名不符。
 - **版本控制与 `x-oss-forbid-overwrite`**：在开启或暂停过版本控制的 bucket 上，OSS 会忽略 `x-oss-forbid-overwrite`。需要“只写一次”语义的 bucket 应保持未开启版本控制状态。
 - **地域默认域名**：URL 由 `Region` 与 `Bucket` 直接拼出（`{bucket}.oss-{region}.aliyuncs.com` 或内网 `-internal`），不接受自定义 endpoint。2025-03-20 之后新开通 OSS 账号在中国内地地域若被限制公网默认域名访问，可在同地域内网配合 `WithInternal()` 使用。
