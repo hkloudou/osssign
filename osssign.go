@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -533,8 +532,8 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 //
 //	v4.go 行号  SDK 中的内容                          本库
 //	19-27       日期格式、算法名、UNSIGNED-PAYLOAD    signQuery 中的字面量
-//	29-40       noEscape：不做编码的字符集            escape
-//	50-61       escapePath                            escape、escapePath
+//	29-40       noEscape：不做编码的字符集            percentEncode
+//	50-61       escapePath                            percentEncode
 //	63-70       isDefaultSignedHeader                 isDefaultSignedHeader
 //	72-85       getCommonAdditionalHeaders            signQuery 的 addList
 //	90-107      calcStringToSign                      signQuery 的 toSign
@@ -552,8 +551,8 @@ func Sign(method string, cfg Config, bucket, key string, opts ...Option) (Signed
 //
 // # 写法与 SDK 不同、结果相同的地方
 //
-//   - 百分号编码。SDK 查表逐字节处理；escape 借用 url.QueryEscape 再做替换。两者输出
-//     逐字节相同，由 TestEscapeMatchesSDK 对照 SDK 的原实现验证。
+//   - 百分号编码。逻辑与 SDK 相同，都是逐字节的单趟循环；只是 "%XX" 用十六进制表
+//     拼出，而不是 fmt.Fprintf。输出由 TestEscapeMatchesSDK 对照 SDK 的原实现验证。
 //   - CanonicalQuery。SDK 把参数放进 url.Values，Encode 之后再按 "&" 拆开、按参数名
 //     排序重拼（131-157）；这里参数固定为六个，直接按参数名顺序写一次。SDK 对空值
 //     省略 "="，这里没有空值的参数。
@@ -683,25 +682,45 @@ func validHeaderValue(s string) bool {
 	return !strings.HasPrefix(s, " ") && !strings.HasSuffix(s, " ")
 }
 
-// escape 对除 RFC 3986 非保留字符（字母、数字和 "-_.~"）外的所有字节做大写百分号编码。
-// 输出与 SDK 的 escapePath(s, true)（v4.go:50-61，字符集见 29-40）逐字节相同。
-//
-// 写法不同：SDK 查表逐字节处理，这里借用 url.QueryEscape。它不编码的字符集恰好也是
-// 字母、数字和 "-_.~"，唯一的区别是把空格编码成 "+"，所以把 "+" 换回 "%20"。字面的
-// "+" 已经被编码成 "%2B"，不会被误换。
-//
-// 性能上两种写法各有快慢，差别都在 1 微秒以内：纯 ASCII 的键 SDK 的写法更快，含中文
-// 等需要大量编码的键这里更快（SDK 每个字节调用一次 fmt.Fprintf）。相对一次签名约
-// 10 微秒的总耗时可以忽略，选这种写法只是因为它短。
+// escape 对除 RFC 3986 非保留字符（字母、数字和 "-_.~"）外的所有字节做大写百分号编码，
+// 用于查询参数的值。
 func escape(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+	return percentEncode(s, false)
 }
 
 // escapePath 对对象键做百分号编码，保留路径分隔符 "/"。
-// 输出与 SDK 的 escapePath(key, false)（v4.go:50-61）逐字节相同。
-//
-// 把 "%2F" 换回 "/" 不会误伤键里本来就有的 "%2F"：其中的 "%" 已先被编码成 "%25"，
-// 结果是 "%252F"，不含 "%2F" 这个子串。
 func escapePath(key string) string {
-	return strings.ReplaceAll(escape(key), "%2F", "/")
+	return percentEncode(key, true)
+}
+
+// percentEncode 逐字节处理 s：非保留字符原样输出，keepSlash 为 true 时 "/" 也原样输出，
+// 其余字节输出为大写的 "%XX"。
+//
+// 逻辑与 SDK 的 escapePath 相同（v4.go:50-61，字符集见 29-40 行的 noEscape），
+// keepSlash 对应 SDK 的 !encodeSep。不同的只有两处写法：字符集直接写成判断而不是
+// 查表；"%XX" 用十六进制表拼出，而不是每个字节调用一次 fmt.Fprintf。后者让含中文等
+// 需要大量编码的键快了数倍。输出由 TestEscapeMatchesSDK 对照 SDK 的原实现验证。
+//
+// 此前的写法是 url.QueryEscape 加两次替换：先把 "+" 换回 "%20"，escapePath 再把
+// "%2F" 换回 "/"。输出同样正确，但正确性依赖两条不显然的前提：字面的 "+" 已被编码成
+// "%2B"，键里本来就有的 "%2F" 已被编码成 "%252F"，所以两次替换都不会误伤。单趟循环
+// 没有这类前提，对着 RFC 3986 的字符集就能看出正确性，也不再需要 net/url。
+func percentEncode(s string, keepSlash bool) string {
+	const upperHex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9',
+			c == '-', c == '.', c == '_', c == '~',
+			c == '/' && keepSlash:
+			b.WriteByte(c)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(upperHex[c>>4])
+			b.WriteByte(upperHex[c&0x0f])
+		}
+	}
+	return b.String()
 }

@@ -179,9 +179,10 @@ func sdkEscapePath(path string, encodeSep bool) string {
 	return buf.String()
 }
 
-// TestEscapeMatchesSDK 验证 escape 和 escapePath 与 SDK 的查表实现输出逐字节相同。
-// 两者写法不同：这里借用 url.QueryEscape 再做两次替换，所以除了穷举单字节和双字节，
-// 还专门覆盖可能被替换误伤的组合（键里本来就有的 "+"、"%2F"、"%2f"、"%252F" 等）。
+// TestEscapeMatchesSDK 验证 escape 和 escapePath 与 SDK 的实现输出逐字节相同。
+// 除了穷举单字节和双字节，还覆盖由 "%"、"2"、"F"、"/"、空格、"+" 等组成的各种组合：
+// 这些是改用单趟循环之前、基于 url.QueryEscape 加替换的写法最容易出错的输入，留作
+// 回归用例。
 func TestEscapeMatchesSDK(t *testing.T) {
 	check := func(s string) {
 		if got, want := escape(s), sdkEscapePath(s, true); got != want {
